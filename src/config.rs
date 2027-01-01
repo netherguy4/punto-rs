@@ -4,8 +4,36 @@ use std::{collections::HashSet, fs, path::Path};
 
 use crate::keys;
 
+/// Терминалы, хранилища паролей и запросы пароля: исключены по умолчанию.
+pub const EXCLUDE_APPS: [&str; 20] = [
+    "konsole",
+    "yakuake",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "ghostty",
+    "xterm",
+    "keepassxc",
+    "1password",
+    "bitwarden",
+    "kwalletmanager",
+    "kwalletmanager5",
+    "kwalletd5",
+    "kwalletd6",
+    "ksshaskpass",
+    "pinentry-qt",
+    "pinentry-qt5",
+    "polkit-kde-authentication-agent-1",
+    "virt-manager",
+];
+
 #[derive(Debug)]
 pub struct Config {
+    /// Исправлять слово само на пробеле; по умолчанию выключено.
+    pub auto_switch: bool,
+    /// Классы окон в нижнем регистре, где автоисправление не работает.
+    pub exclude_apps: Vec<String>,
     pub hotkey: Vec<u16>,
     pub phrase_hotkey: Vec<u16>,
     pub pause_hotkey: Vec<u16>,
@@ -23,12 +51,14 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auto_switch: false,
+            exclude_apps: EXCLUDE_APPS.iter().map(|app| app.to_string()).collect(),
             hotkey: vec![keys::KEY_INSERT],
             phrase_hotkey: vec![keys::KEY_LEFTMETA, keys::KEY_INSERT],
             pause_hotkey: vec![keys::KEY_LEFTMETA, 119],
             layout_switch: vec![keys::KEY_LEFTMETA, keys::KEY_SPACE],
-            key_delay_ms: 6,
-            post_backspace_ms: 20,
+            key_delay_ms: 1,
+            post_backspace_ms: 0,
             switch_delay_ms: 120,
             devices: Vec::new(),
             max_strokes: 512,
@@ -72,6 +102,11 @@ impl Config {
                 continue;
             }
             let applied = match key {
+                "auto-switch" => assign_bool(value, &mut cfg.auto_switch),
+                "exclude-apps" => {
+                    cfg.exclude_apps = list(&value.to_lowercase());
+                    true
+                }
                 "hotkey" => assign_combo(value, &mut cfg.hotkey),
                 "phrase-hotkey" => assign_combo(value, &mut cfg.phrase_hotkey),
                 "pause-hotkey" => assign_combo(value, &mut cfg.pause_hotkey),
@@ -89,12 +124,7 @@ impl Config {
                 "track-mouse" => assign_bool(value, &mut cfg.track_mouse),
                 "session-guard" => assign_bool(value, &mut cfg.session_guard),
                 "devices" => {
-                    cfg.devices = value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
+                    cfg.devices = list(value);
                     true
                 }
                 _ => {
@@ -131,12 +161,24 @@ impl Config {
                 ));
             }
         }
+        if cfg.auto_switch && !cfg.session_guard {
+            errors.push("'auto-switch=yes' требует 'session-guard=yes'".to_string());
+        }
         if errors.is_empty() {
             Ok(cfg)
         } else {
             Err(errors.join("\n"))
         }
     }
+}
+
+fn list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn assign_combo(value: &str, target: &mut Vec<u16>) -> bool {
@@ -176,6 +218,10 @@ mod tests {
         assert_eq!(cfg.hotkey, Config::default().hotkey);
         assert_eq!(cfg.pause_hotkey, Config::default().pause_hotkey);
         assert!(cfg.session_guard);
+        assert!(!cfg.auto_switch);
+        assert_eq!(cfg.exclude_apps, Config::default().exclude_apps);
+        assert_eq!(cfg.key_delay_ms, Config::default().key_delay_ms);
+        assert_eq!(cfg.post_backspace_ms, Config::default().post_backspace_ms);
     }
 
     #[test]
@@ -186,6 +232,20 @@ mod tests {
         assert_eq!(cfg.devices, vec!["Keyboard A", "Keyboard B"]);
         assert!(!cfg.track_mouse);
         assert_eq!(cfg.switch_delay_ms, 200);
+    }
+
+    #[test]
+    fn auto_switch_is_opt_in_and_needs_session_guard() {
+        assert!(!Config::parse("").unwrap().auto_switch);
+        let cfg = Config::parse("auto-switch=yes\nexclude-apps=Org.KDE.Konsole, kitty").unwrap();
+        assert!(cfg.auto_switch);
+        assert_eq!(cfg.exclude_apps, vec!["org.kde.konsole", "kitty"]);
+        assert!(Config::parse("exclude-apps=")
+            .unwrap()
+            .exclude_apps
+            .is_empty());
+        assert!(Config::parse("auto-switch=yes\nsession-guard=no").is_err());
+        assert!(Config::parse("auto-switch=maybe").is_err());
     }
 
     #[test]

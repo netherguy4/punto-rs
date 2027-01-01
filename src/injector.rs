@@ -7,6 +7,21 @@ use evdev::{AttributeSet, EventType, InputEvent, Key};
 
 use crate::{config::Config, keys, state::Stroke};
 
+/// Пауза между шагами коррекции.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    Fixed(Duration),
+    Switch(Duration),
+}
+
+impl Pause {
+    pub fn duration(self) -> Duration {
+        match self {
+            Pause::Fixed(duration) | Pause::Switch(duration) => duration,
+        }
+    }
+}
+
 pub trait KeyOutput {
     fn emit_key(&mut self, code: u16, value: i32) -> io::Result<()>;
 }
@@ -56,7 +71,24 @@ impl<T: KeyOutput> Injector<T> {
         Ok(())
     }
 
-    fn release_all(&mut self) -> io::Result<()> {
+    /// Переигрывает клавишу, перехваченную у композитора на время коррекции.
+    /// Повтор (2) не нужен: композитор повторяет сам; отпускание - только
+    /// для клавиш, нажатых здесь.
+    pub fn forward(&mut self, code: u16, value: i32) -> io::Result<()> {
+        match value {
+            1 => self.emit(code, 1),
+            0 if self.pressed.contains(&code) => self.emit(code, 0),
+            _ => Ok(()),
+        }
+    }
+
+    /// Держит ли виртуальная клавиатура нажатые клавиши.
+    pub fn holding(&self) -> bool {
+        !self.pressed.is_empty()
+    }
+
+    /// Отпускает все клавиши, нажатые виртуальной клавиатурой.
+    pub fn release_all(&mut self) -> io::Result<()> {
         let mut error = None;
         for code in self.pressed.clone().into_iter().rev() {
             if let Err(err) = self.emit(code, 0) {
@@ -71,18 +103,18 @@ impl<T: KeyOutput> Injector<T> {
         code: u16,
         value: i32,
         delay: Duration,
-        wait: &mut impl FnMut(Duration) -> io::Result<()>,
+        wait: &mut impl FnMut(Pause) -> io::Result<()>,
     ) -> io::Result<()> {
-        wait(Duration::ZERO)?;
+        wait(Pause::Fixed(Duration::ZERO))?;
         self.emit(code, value)?;
-        wait(delay)
+        wait(Pause::Fixed(delay))
     }
 
     fn tap(
         &mut self,
         code: u16,
         delay: Duration,
-        wait: &mut impl FnMut(Duration) -> io::Result<()>,
+        wait: &mut impl FnMut(Pause) -> io::Result<()>,
     ) -> io::Result<()> {
         self.key(code, 1, delay, wait)?;
         self.key(code, 0, delay, wait)
@@ -92,7 +124,7 @@ impl<T: KeyOutput> Injector<T> {
         &mut self,
         strokes: &[Stroke],
         cfg: &Config,
-        mut wait: impl FnMut(Duration) -> io::Result<()>,
+        mut wait: impl FnMut(Pause) -> io::Result<()>,
     ) -> io::Result<()> {
         if strokes.is_empty() {
             return Ok(());
@@ -102,14 +134,14 @@ impl<T: KeyOutput> Injector<T> {
             for _ in strokes {
                 self.tap(keys::KEY_BACKSPACE, delay, &mut wait)?;
             }
-            wait(Duration::from_millis(cfg.post_backspace_ms))?;
+            wait(Pause::Fixed(Duration::from_millis(cfg.post_backspace_ms)))?;
             for &code in &cfg.layout_switch {
                 self.key(code, 1, delay, &mut wait)?;
             }
             for &code in cfg.layout_switch.iter().rev() {
                 self.key(code, 0, delay, &mut wait)?;
             }
-            wait(Duration::from_millis(cfg.switch_delay_ms))?;
+            wait(Pause::Switch(Duration::from_millis(cfg.switch_delay_ms)))?;
             for stroke in strokes {
                 if stroke.shift {
                     self.key(keys::KEY_LEFTSHIFT, 1, delay, &mut wait)?;

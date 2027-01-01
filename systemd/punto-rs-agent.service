@@ -1,0 +1,20 @@
+[Unit]
+Description=punto-rs — агент сессии KDE Plasma (раскладка и активное окно)
+Documentation=https://github.com/netherguy4/punto-rs
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/punto-rs --agent
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=32M
+
+[Install]
+WantedBy=graphical-session.target

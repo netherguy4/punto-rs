@@ -8,6 +8,8 @@ use std::{
 use crate::{
     config::Config,
     keys,
+    layout::{self, Lang},
+    session::ActiveSession,
     state::{Buffer, Stroke},
 };
 
@@ -24,8 +26,21 @@ pub enum DeviceEvent {
     Key(KeyEvent),
     Click,
     Disconnected(u64),
-    Session(Option<String>),
+    Session(Option<ActiveSession>),
     LostEvents(u64),
+    Agent(Option<AgentState>),
+}
+
+/// Последнее состояние рабочего стола, которое сообщил агент пользователя `uid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentState {
+    pub uid: u32,
+    /// Активная раскладка; `None` - неизвестна или не пара `us`/`ru`.
+    pub layout: Option<Lang>,
+    /// Класс активного окна в нижнем регистре; `None` - неизвестен.
+    pub window: Option<String>,
+    /// Номер активации окна: растёт и при переходе между окнами одного класса.
+    pub focus: u64,
 }
 
 #[derive(Default)]
@@ -73,9 +88,30 @@ impl HeldKeys {
     }
 }
 
+fn short_words_before(phrase: &[Stroke], mut start: usize, shown: Lang) -> usize {
+    while start >= 2 && phrase[start - 1].code == keys::KEY_SPACE {
+        let end = start - 1;
+        let begin = phrase[..end]
+            .iter()
+            .rposition(|stroke| keys::is_separator(stroke.code))
+            .map_or(0, |index| index + 1);
+        let letters: Vec<(u16, bool)> = phrase[begin..end]
+            .iter()
+            .map(|stroke| (stroke.code, stroke.shift))
+            .collect();
+        if letters.is_empty() || !layout::short_wrong(&letters, shown) {
+            break;
+        }
+        start = begin;
+    }
+    start
+}
+
 pub struct PendingFix {
     pub strokes: Vec<Stroke>,
     pub phrase: bool,
+    /// Найдено детектором на пробеле, а не по хоткею.
+    pub auto: bool,
     trigger: u16,
     ready_at: Option<Instant>,
 }
@@ -85,9 +121,10 @@ pub struct Engine {
     held: HeldKeys,
     pending: Option<PendingFix>,
     pub paused: bool,
-    session: Option<String>,
+    session: Option<ActiveSession>,
     last_input: Instant,
     unsynced: HashSet<u64>,
+    agent: Option<AgentState>,
 }
 
 impl Engine {
@@ -97,9 +134,78 @@ impl Engine {
             held: HeldKeys::default(),
             pending: None,
             paused: false,
-            session: (!cfg.session_guard).then(|| "unguarded".to_string()),
+            session: (!cfg.session_guard).then(ActiveSession::unguarded),
             last_input: now,
             unsynced: HashSet::new(),
+            agent: None,
+        }
+    }
+
+    fn active_agent(&self) -> Option<&AgentState> {
+        let uid = self.session.as_ref()?.uid?;
+        self.agent.as_ref().filter(|agent| agent.uid == uid)
+    }
+
+    /// Раскладка по данным агента пользователя активной сессии.
+    pub fn layout(&self) -> Option<Lang> {
+        self.active_agent()?.layout
+    }
+
+    /// Отличается ли `state` от известного только раскладкой: тогда это может
+    /// быть ответ на свою же смену раскладки, а не переход в другое окно.
+    pub fn same_window(&self, state: &AgentState) -> bool {
+        self.active_agent().is_some_and(|agent| {
+            agent.uid == state.uid && agent.focus == state.focus && agent.window == state.window
+        })
+    }
+
+    /// Агент подтвердил раскладку, на которую переключила коррекция. Его
+    /// сообщение о той же смене после этого не сбрасывает буфер.
+    pub fn switched(&mut self) {
+        if let Some(agent) = &mut self.agent {
+            agent.layout = agent.layout.map(Lang::other);
+        }
+    }
+
+    fn excluded(&self, cfg: &Config) -> bool {
+        if cfg.exclude_apps.is_empty() {
+            return false;
+        }
+        let Some(window) = self
+            .active_agent()
+            .and_then(|agent| agent.window.as_deref())
+        else {
+            return true;
+        };
+        let short = window.rsplit('.').next().unwrap_or(window);
+        cfg.exclude_apps
+            .iter()
+            .any(|app| app == window || app == short)
+    }
+
+    fn check_last_word(&mut self, cfg: &Config) {
+        if !cfg.auto_switch || self.excluded(cfg) {
+            return;
+        }
+        let Some(shown) = self.layout() else {
+            return;
+        };
+        let word = self.buffer.last_word();
+        let letters: Vec<(u16, bool)> = word
+            .iter()
+            .take_while(|stroke| !keys::is_separator(stroke.code))
+            .map(|stroke| (stroke.code, stroke.shift))
+            .collect();
+        if word.len() == letters.len() + 1 && layout::wrong_layout(&letters, shown) {
+            let phrase = self.buffer.phrase();
+            let start = short_words_before(phrase, phrase.len() - word.len(), shown);
+            self.pending = Some(PendingFix {
+                strokes: phrase[start..].to_vec(),
+                phrase: false,
+                auto: true,
+                trigger: keys::KEY_SPACE,
+                ready_at: None,
+            });
         }
     }
 
@@ -127,6 +233,32 @@ impl Engine {
         }
     }
 
+    fn observe_pending(&mut self, event: &KeyEvent, now: Instant) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let typed =
+            !self.held.command() && (keys::is_char(event.code) || keys::is_separator(event.code));
+        if pending.auto && event.value == 1 && (typed || keys::is_shift(event.code)) {
+            if typed {
+                let shift = self.held.shift();
+                self.buffer.push(event.code, shift);
+                pending.strokes.push(Stroke {
+                    code: event.code,
+                    shift,
+                });
+            }
+            pending.ready_at = None;
+            self.last_input = now;
+        } else if event.value == 1
+            || (event.value == 2 && (pending.auto || event.code != pending.trigger))
+        {
+            self.invalidate();
+        } else if self.held.keys.is_empty() {
+            pending.ready_at = Some(now + Duration::from_millis(30));
+        }
+    }
+
     pub fn observe(&mut self, event: DeviceEvent, cfg: &Config, now: Instant) {
         self.expire(cfg, now);
         self.observe_device_state(&event);
@@ -135,12 +267,19 @@ impl Engine {
             self.invalidate();
             return;
         }
+        if let DeviceEvent::Agent(agent) = event {
+            if self.agent != agent {
+                self.agent = agent;
+                self.invalidate();
+            }
+            return;
+        }
         let DeviceEvent::Key(event) = event else {
             self.invalidate();
             return;
         };
         if event.value == 1
-            && event.code == *cfg.pause_hotkey.last().unwrap()
+            && cfg.pause_hotkey.last() == Some(&event.code)
             && self.held.matches(&cfg.pause_hotkey)
         {
             self.paused = !self.paused;
@@ -151,12 +290,8 @@ impl Engine {
             self.invalidate();
             return;
         }
-        if let Some(pending) = &mut self.pending {
-            if event.value == 1 || (event.value == 2 && event.code != pending.trigger) {
-                self.invalidate();
-            } else if self.held.keys.is_empty() {
-                pending.ready_at = Some(now + Duration::from_millis(30));
-            }
+        if self.pending.is_some() {
+            self.observe_pending(&event, now);
             return;
         }
         if event.value == 0 {
@@ -168,11 +303,11 @@ impl Engine {
             self.invalidate();
             return;
         }
-        let phrase = if event.code == *cfg.phrase_hotkey.last().unwrap()
+        let phrase = if cfg.phrase_hotkey.last() == Some(&event.code)
             && self.held.matches(&cfg.phrase_hotkey)
         {
             Some(true)
-        } else if event.code == *cfg.hotkey.last().unwrap() && self.held.matches(&cfg.hotkey) {
+        } else if cfg.hotkey.last() == Some(&event.code) && self.held.matches(&cfg.hotkey) {
             Some(false)
         } else {
             None
@@ -187,6 +322,7 @@ impl Engine {
                 self.pending = Some(PendingFix {
                     strokes: strokes.to_vec(),
                     phrase,
+                    auto: false,
                     trigger: event.code,
                     ready_at: None,
                 });
@@ -208,6 +344,9 @@ impl Engine {
             self.invalidate();
         } else if keys::is_char(event.code) || keys::is_separator(event.code) {
             self.buffer.push(event.code, self.held.shift());
+            if event.code == keys::KEY_SPACE {
+                self.check_last_word(cfg);
+            }
         } else {
             self.invalidate();
         }
@@ -227,8 +366,11 @@ impl Engine {
         }
     }
 
-    pub fn discard(&mut self, event: DeviceEvent) {
-        self.observe_device_state(&event);
+    pub fn discard(&mut self, event: &DeviceEvent) {
+        self.observe_device_state(event);
+        if let DeviceEvent::Agent(agent) = event {
+            self.agent.clone_from(agent);
+        }
         self.invalidate();
     }
 
@@ -436,7 +578,7 @@ mod tests {
         h.event(DeviceEvent::Session(None));
         h.tap(48);
         assert!(h.fix().is_none());
-        h.event(DeviceEvent::Session(Some("new-session".into())));
+        h.event(DeviceEvent::Session(Some(session("new-session", 1000))));
         assert!(h.fix().is_none());
         h.tap(30);
         assert!(h.fix().is_some());
@@ -469,5 +611,237 @@ mod tests {
         );
         h.key(1, 48, 0);
         assert!(h.fix().is_none());
+    }
+
+    const PRIVET_ON_EN: [u16; 6] = [34, 35, 48, 32, 20, 49];
+    const HELLO: [u16; 5] = [35, 18, 38, 38, 24];
+
+    const UID: u32 = 1000;
+
+    fn session(id: &str, uid: u32) -> ActiveSession {
+        ActiveSession {
+            id: id.into(),
+            uid: Some(uid),
+        }
+    }
+
+    fn agent(layout: Option<Lang>) -> AgentState {
+        AgentState {
+            uid: UID,
+            layout,
+            window: Some("org.kde.kate".into()),
+            focus: 1,
+        }
+    }
+
+    impl Harness {
+        fn on_layout(layout: Option<Lang>) -> Self {
+            let mut h = Self::new();
+            h.cfg.auto_switch = true;
+            h.event(DeviceEvent::Session(Some(session("s1", UID))));
+            h.event(DeviceEvent::Agent(Some(agent(layout))));
+            h
+        }
+        fn type_wrong_word(&mut self) -> Option<PendingFix> {
+            self.type_codes(&PRIVET_ON_EN);
+            self.tap(keys::KEY_SPACE);
+            self.ready()
+        }
+        fn type_codes(&mut self, codes: &[u16]) {
+            for &code in codes {
+                self.tap(code);
+            }
+        }
+    }
+
+    #[test]
+    fn test_auto_wrong_word_then_space_schedules_word_with_space() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.tap(keys::KEY_SPACE);
+        let fix = h.ready().unwrap();
+        assert!(fix.auto);
+        let codes: Vec<u16> = fix.strokes.iter().map(|stroke| stroke.code).collect();
+        assert_eq!(codes, [&PRIVET_ON_EN[..], &[keys::KEY_SPACE]].concat());
+    }
+
+    #[test]
+    fn test_auto_single_letter_alone_kept_before_fixed_word_joins_fix() {
+        const F: u16 = 33;
+        const A: u16 = 30;
+        const ON_ON_EN: [u16; 3] = [36, 21, keys::KEY_SPACE];
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&[F, keys::KEY_SPACE]);
+        assert!(h.ready().is_none());
+        h.type_codes(&ON_ON_EN);
+        let codes: Vec<u16> = h.ready().unwrap().strokes.iter().map(|s| s.code).collect();
+        assert_eq!(codes, [&[F, keys::KEY_SPACE][..], &ON_ON_EN].concat());
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&[A, keys::KEY_SPACE]);
+        h.type_codes(&ON_ON_EN);
+        assert_eq!(h.ready().unwrap().strokes.len(), ON_ON_EN.len());
+    }
+
+    #[test]
+    fn test_auto_exception_short_word_before_fix_not_joined() {
+        const RU_ON_RU: [u16; 2] = [35, 18];
+        const GIT_ON_RU: [u16; 3] = [34, 23, 20];
+        let mut h = Harness::on_layout(Some(Lang::Ru));
+        h.type_codes(&RU_ON_RU);
+        h.tap(keys::KEY_SPACE);
+        assert!(h.ready().is_none());
+        h.type_codes(&GIT_ON_RU);
+        h.tap(keys::KEY_SPACE);
+        let codes: Vec<u16> = h.ready().unwrap().strokes.iter().map(|s| s.code).collect();
+        assert_eq!(codes, [&GIT_ON_RU[..], &[keys::KEY_SPACE]].concat());
+    }
+
+    #[test]
+    fn test_auto_right_word_unknown_layout_or_disabled_not_scheduled() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&HELLO);
+        h.tap(keys::KEY_SPACE);
+        assert!(h.ready().is_none());
+        let mut h = Harness::on_layout(None);
+        h.type_codes(&PRIVET_ON_EN);
+        h.tap(keys::KEY_SPACE);
+        assert!(h.ready().is_none());
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.cfg.auto_switch = false;
+        h.type_codes(&PRIVET_ON_EN);
+        h.tap(keys::KEY_SPACE);
+        assert!(h.ready().is_none());
+    }
+
+    #[test]
+    fn test_auto_next_key_before_space_release_extends_fix() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.key(1, keys::KEY_SPACE, 1);
+        h.key(1, 19, 1);
+        h.key(1, keys::KEY_SPACE, 0);
+        assert!(h.ready().is_none());
+        h.key(1, 19, 0);
+        let fix = h.ready().unwrap();
+        assert_eq!(fix.strokes.len(), PRIVET_ON_EN.len() + 2);
+        assert_eq!(fix.strokes.last().map(|stroke| stroke.code), Some(19));
+    }
+
+    #[test]
+    fn test_auto_backspace_or_held_space_cancels_fix() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.key(1, keys::KEY_SPACE, 1);
+        h.key(1, keys::KEY_SPACE, 2);
+        h.key(1, keys::KEY_SPACE, 0);
+        assert!(h.ready().is_none());
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.key(1, keys::KEY_SPACE, 1);
+        h.tap(keys::KEY_BACKSPACE);
+        h.key(1, keys::KEY_SPACE, 0);
+        assert!(h.ready().is_none());
+    }
+
+    #[test]
+    fn test_layout_event_new_layout_forgets_history_same_keeps_it() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.tap(30);
+        h.event(DeviceEvent::Agent(Some(agent(Some(Lang::En)))));
+        assert!(h.fix().is_some());
+        h.tap(30);
+        h.event(DeviceEvent::Agent(Some(agent(Some(Lang::Ru)))));
+        assert!(h.fix().is_none());
+    }
+
+    #[test]
+    fn test_switched_toggles_layout_so_own_signal_keeps_history() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.tap(keys::KEY_SPACE);
+        assert!(h.ready().is_some());
+        h.engine.switched();
+        h.event(DeviceEvent::Agent(Some(agent(Some(Lang::Ru)))));
+        let undo = h.fix().unwrap();
+        assert!(!undo.auto);
+        assert_eq!(undo.strokes.len(), PRIVET_ON_EN.len() + 1);
+    }
+
+    #[test]
+    fn test_auto_ignores_agent_of_another_user() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.event(DeviceEvent::Session(Some(session("s2", UID + 1))));
+        assert_eq!(h.engine.layout(), None);
+        assert!(h.type_wrong_word().is_none());
+        h.event(DeviceEvent::Session(Some(session("s1", UID))));
+        assert!(h.type_wrong_word().is_some());
+    }
+
+    #[test]
+    fn test_auto_off_when_session_user_is_unknown() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.event(DeviceEvent::Session(Some(ActiveSession::unguarded())));
+        assert!(h.type_wrong_word().is_none());
+    }
+
+    #[test]
+    fn test_auto_skips_excluded_and_unknown_windows_but_hotkey_works() {
+        for (window, fixed) in [
+            (Some("org.kde.kate"), true),
+            (Some("org.kde.konsole"), false),
+            (Some("konsole"), false),
+            (Some("konsole-notes"), true),
+            (None, false),
+        ] {
+            let mut h = Harness::on_layout(Some(Lang::En));
+            h.cfg.exclude_apps = vec!["konsole".into()];
+            h.event(DeviceEvent::Agent(Some(AgentState {
+                window: window.map(str::to_string),
+                ..agent(Some(Lang::En))
+            })));
+            assert_eq!(h.type_wrong_word().is_some(), fixed, "{window:?}");
+            assert!(h.fix().is_some(), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_window_allowed_without_exclusions() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.cfg.exclude_apps.clear();
+        h.event(DeviceEvent::Agent(Some(AgentState {
+            window: None,
+            ..agent(Some(Lang::En))
+        })));
+        assert!(h.type_wrong_word().is_some());
+    }
+
+    #[test]
+    fn test_window_activation_forgets_history_even_for_same_class() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.event(DeviceEvent::Agent(Some(AgentState {
+            focus: 2,
+            ..agent(Some(Lang::En))
+        })));
+        assert!(h.fix().is_none());
+    }
+
+    #[test]
+    fn test_agent_disconnect_disables_auto_until_it_returns() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.event(DeviceEvent::Agent(None));
+        assert!(h.type_wrong_word().is_none());
+        h.event(DeviceEvent::Agent(Some(agent(Some(Lang::En)))));
+        assert!(h.type_wrong_word().is_some());
+    }
+
+    #[test]
+    fn test_enter_and_tab_never_trigger_auto() {
+        for code in [keys::KEY_ENTER, keys::KEY_TAB] {
+            let mut h = Harness::on_layout(Some(Lang::En));
+            h.type_codes(&PRIVET_ON_EN);
+            h.tap(code);
+            assert!(h.ready().is_none());
+        }
     }
 }
