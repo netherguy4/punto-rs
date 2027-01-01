@@ -182,21 +182,15 @@ fn main() {
     tap(&mut kbd, 110);
     let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(first, (14, 1));
-    key(&mut kbd, 29, 1);
-    let mut aborted = vec![first];
-    while let Ok(event) = rx.recv_timeout(Duration::from_millis(250)) {
-        aborted.push(event);
-    }
-    key(&mut kbd, 29, 0);
-    assert!(
-        aborted.iter().all(|(code, _)| *code == 14),
-        "replay continued after Ctrl"
-    );
-    assert!(aborted.iter().filter(|(_, value)| *value == 1).count() < 80);
-    released(&aborted);
-    tap(&mut kbd, 110);
-    quiet(&rx, "aborted buffer reused");
-    println!("PASS: input interrupts live injection and releases synthetic keys");
+    tap(&mut kbd, 48);
+    let mut events = vec![first];
+    events.extend(output(&rx));
+    let mut replayed = expected(&[(30, false); 80]);
+    replayed.extend([(48, 1), (48, 0)]);
+    assert_eq!(events, replayed);
+    println!("PASS: input typed during correction is held and replayed after it");
+
+    tap(&mut kbd, 28);
 
     type_word(&mut kbd);
     drop(kbd);

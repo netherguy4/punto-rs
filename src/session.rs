@@ -17,10 +17,28 @@ use dbus::{
 const LOGIN: &str = "org.freedesktop.login1";
 const TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Активная разблокированная сессия seat0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub id: String,
+    /// Владелец сессии по logind; `None` при `session-guard=no`.
+    pub uid: Option<u32>,
+}
+
+impl ActiveSession {
+    /// Условная сессия для режима без logind.
+    pub fn unguarded() -> Self {
+        Self {
+            id: "unguarded".into(),
+            uid: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Context {
     pub generation: u64,
-    pub session: Option<String>,
+    pub session: Option<ActiveSession>,
     valid_until: Option<std::time::Instant>,
 }
 
@@ -31,7 +49,7 @@ impl SessionGuard {
     pub fn new(enabled: bool) -> Self {
         Self(Arc::new(Mutex::new(Context {
             generation: 0,
-            session: (!enabled).then(|| "unguarded".into()),
+            session: (!enabled).then(ActiveSession::unguarded),
             valid_until: None,
         })))
     }
@@ -47,7 +65,7 @@ impl SessionGuard {
         }
         state.clone()
     }
-    pub fn set(&self, session: Option<String>) {
+    pub fn set(&self, session: Option<ActiveSession>) {
         let mut state = self.0.lock().unwrap();
         state.valid_until = Some(std::time::Instant::now() + Duration::from_secs(2));
         if state.session != session {
@@ -134,7 +152,7 @@ impl SessionGuard {
     }
 }
 
-fn snapshot(connection: &Connection) -> Result<Option<String>, dbus::Error> {
+fn snapshot(connection: &Connection) -> Result<Option<ActiveSession>, dbus::Error> {
     let manager = connection.with_proxy(LOGIN, "/org/freedesktop/login1", TIMEOUT);
     let sleeping: bool = manager.get("org.freedesktop.login1.Manager", "PreparingForSleep")?;
     let shutdown: bool = manager.get("org.freedesktop.login1.Manager", "PreparingForShutdown")?;
@@ -149,6 +167,7 @@ fn snapshot(connection: &Connection) -> Result<Option<String>, dbus::Error> {
     }
     let session = connection.with_proxy(LOGIN, path, TIMEOUT);
     let properties = session.get_all("org.freedesktop.login1.Session")?;
+    let (uid, _): (u32, Path<'static>) = session.get("org.freedesktop.login1.Session", "User")?;
     let string = |name: &str| properties.get(name).and_then(|v| v.0.as_str());
     let boolean = |name: &str| properties.get(name).and_then(|v| v.0.as_i64());
     let allowed = allowed_session(
@@ -161,10 +180,10 @@ fn snapshot(connection: &Connection) -> Result<Option<String>, dbus::Error> {
     );
     let (current, _): (String, Path<'static>) =
         seat.get("org.freedesktop.login1.Seat", "ActiveSession")?;
-    Ok((allowed && current == id).then_some(id))
+    Ok((allowed && current == id).then_some(ActiveSession { id, uid: Some(uid) }))
 }
 
-pub fn check() -> Result<Option<String>, dbus::Error> {
+pub fn check() -> Result<Option<ActiveSession>, dbus::Error> {
     snapshot(&Connection::new_system()?)
 }
 
@@ -193,6 +212,23 @@ fn allowed_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(id: &str, uid: u32) -> ActiveSession {
+        ActiveSession {
+            id: id.into(),
+            uid: Some(uid),
+        }
+    }
+
+    #[test]
+    fn same_session_id_with_another_owner_is_a_new_generation() {
+        let guard = SessionGuard::new(true);
+        guard.set(Some(session("a", 1000)));
+        let before = guard.context().generation;
+        guard.set(Some(session("a", 1001)));
+        assert_ne!(guard.context().generation, before);
+    }
+
     #[test]
     fn only_known_unlocked_local_graphical_user_session_is_allowed() {
         assert!(allowed_session(
@@ -256,7 +292,7 @@ mod tests {
     #[test]
     fn stale_logind_snapshot_disables_correction() {
         let guard = SessionGuard::new(true);
-        guard.set(Some("a".into()));
+        guard.set(Some(session("a", 1000)));
         let before = guard.context().generation;
         guard.0.lock().unwrap().valid_until = Some(std::time::Instant::now());
         assert!(guard.context().session.is_none());
@@ -267,12 +303,12 @@ mod tests {
     fn session_generations_invalidate_queued_input() {
         let guard = SessionGuard::new(true);
         assert!(guard.context().session.is_none());
-        guard.set(Some("a".into()));
+        guard.set(Some(session("a", 1000)));
         let before = guard.context().generation;
-        guard.set(Some("a".into()));
+        guard.set(Some(session("a", 1000)));
         assert_eq!(guard.context().generation, before);
         guard.invalidate();
-        guard.set(Some("a".into()));
+        guard.set(Some(session("a", 1000)));
         assert_ne!(guard.context().generation, before);
     }
 }
