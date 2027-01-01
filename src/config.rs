@@ -34,6 +34,8 @@ pub struct Config {
     pub auto_switch: bool,
     /// Классы окон в нижнем регистре, где автоисправление не работает.
     pub exclude_apps: Vec<String>,
+    /// Классы окон, где слово исправляется, даже если вид поля неизвестен.
+    pub unknown_field_apps: Vec<String>,
     pub hotkey: Vec<u16>,
     pub phrase_hotkey: Vec<u16>,
     pub pause_hotkey: Vec<u16>,
@@ -53,6 +55,7 @@ impl Default for Config {
         Self {
             auto_switch: false,
             exclude_apps: EXCLUDE_APPS.iter().map(|app| app.to_string()).collect(),
+            unknown_field_apps: Vec::new(),
             hotkey: vec![keys::KEY_INSERT],
             phrase_hotkey: vec![keys::KEY_LEFTMETA, keys::KEY_INSERT],
             pause_hotkey: vec![keys::KEY_LEFTMETA, 119],
@@ -105,6 +108,10 @@ impl Config {
                 "auto-switch" => assign_bool(value, &mut cfg.auto_switch),
                 "exclude-apps" => {
                     cfg.exclude_apps = list(&value.to_lowercase());
+                    true
+                }
+                "unknown-field-apps" => {
+                    cfg.unknown_field_apps = list(&value.to_lowercase());
                     true
                 }
                 "hotkey" => assign_combo(value, &mut cfg.hotkey),
@@ -240,6 +247,9 @@ mod tests {
         let cfg = Config::parse("auto-switch=yes\nexclude-apps=Org.KDE.Konsole, kitty").unwrap();
         assert!(cfg.auto_switch);
         assert_eq!(cfg.exclude_apps, vec!["org.kde.konsole", "kitty"]);
+        assert!(cfg.unknown_field_apps.is_empty());
+        let cfg = Config::parse("unknown-field-apps=Steam, jetbrains-idea").unwrap();
+        assert_eq!(cfg.unknown_field_apps, vec!["steam", "jetbrains-idea"]);
         assert!(Config::parse("exclude-apps=")
             .unwrap()
             .exclude_apps

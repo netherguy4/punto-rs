@@ -12,5 +12,5 @@ DESTDIR="$destination" sh "$source_dir/scripts/install.sh" "$binary"
 cmp "$destination/expected.conf" "$destination/etc/punto-rs/config.conf"
 cmp "$source_dir/config/punto-rs.conf" "$destination/etc/punto-rs/config.conf.example"
 cmp "$source_dir/systemd/punto-rs.service" "$destination/etc/systemd/system/punto-rs.service"
-cmp "$source_dir/systemd/punto-rs-agent.service" "$destination/etc/systemd/user/punto-rs-agent.service"
+cmp "$source_dir/desktop/io.github.netherguy4.PuntoRs.desktop" "$destination/usr/local/share/applications/io.github.netherguy4.PuntoRs.desktop"
 echo 'PASS: installation and update preserve local config'

@@ -13,6 +13,7 @@ use crate::{
     config::Config,
     devices::{Grab, Grabs},
     engine::{DeviceEvent, Engine},
+    field::Field,
     injector::{Injector, KeyOutput, Pause},
     layout::Lang,
     session::SessionGuard,
@@ -110,6 +111,18 @@ impl Capture<'_> {
     }
 }
 
+fn describe((field, window): (Field, Option<&str>)) -> String {
+    format!(
+        "окно {}, поле: {}",
+        window.unwrap_or("неизвестно"),
+        match field {
+            Field::Text => "обычное",
+            Field::Password => "пароль, ввод не запоминается",
+            Field::Unknown => "вид неизвестен",
+        }
+    )
+}
+
 /// Главный цикл: копит ввод в движке и выполняет готовые коррекции.
 /// Возвращает `Ok` при остановке и ошибку записи в uinput.
 pub fn run<T: KeyOutput>(
@@ -123,6 +136,7 @@ pub fn run<T: KeyOutput>(
 ) -> io::Result<()> {
     let mut engine = Engine::new(cfg, Instant::now());
     let mut generation = u64::MAX;
+    let mut focus = None;
     loop {
         if stopped.load(Ordering::Relaxed) {
             return Ok(());
@@ -161,6 +175,16 @@ pub fn run<T: KeyOutput>(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        if verbose {
+            let current = engine.focus().map(describe);
+            if focus != current {
+                eprintln!(
+                    "punto-rs: {}",
+                    current.as_deref().unwrap_or("данных агента нет")
+                );
+                focus = current;
+            }
         }
         if let Some(fix) = engine.take_ready(cfg, Instant::now()) {
             if verbose {
@@ -261,7 +285,7 @@ fn wait_for_input(
         if let Some(message) = message {
             let expected_event = match &message.event {
                 DeviceEvent::Key(_) => true,
-                DeviceEvent::Agent(Some(state)) => engine.same_window(state),
+                DeviceEvent::Agent(Some(state)) => engine.same_focus(state),
                 _ => false,
             };
             let captured = expected_event
@@ -549,6 +573,7 @@ mod tests {
             layout,
             window: Some("org.kde.kate".into()),
             focus,
+            field: Field::Text,
         }))
     }
 

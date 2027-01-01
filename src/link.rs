@@ -1,5 +1,5 @@
 //! Канал от агента сессии к демону: Unix-сокет, по которому идут только
-//! раскладка и класс активного окна. Обратно демон ничего не отправляет.
+//! раскладка, класс активного окна и вид поля ввода. Обратно демон ничего не отправляет.
 //!
 //! Владельца соединения сообщает ядро (`SO_PEERCRED`). Демон принимает агента
 //! только от владельца активной сессии logind.
@@ -26,6 +26,7 @@ use std::{
 use crate::{
     daemon::Message,
     engine::{AgentState, DeviceEvent},
+    field::Field,
     layout::Lang,
     session::SessionGuard,
 };
@@ -41,6 +42,7 @@ const POLL: Duration = Duration::from_millis(200);
 enum Update {
     Layout(Option<Lang>),
     Window(Option<String>),
+    Field(Field),
 }
 
 fn parse(line: &str) -> Option<Update> {
@@ -49,6 +51,9 @@ fn parse(line: &str) -> Option<Update> {
         ("layout", "en") => Some(Update::Layout(Some(Lang::En))),
         ("layout", "ru") => Some(Update::Layout(Some(Lang::Ru))),
         ("layout", "none") => Some(Update::Layout(None)),
+        ("field", "text") => Some(Update::Field(Field::Text)),
+        ("field", "password") => Some(Update::Field(Field::Password)),
+        ("field", "unknown") => Some(Update::Field(Field::Unknown)),
         ("window", class) if class.len() <= MAX_CLASS && !class.chars().any(char::is_control) => {
             Some(Update::Window(
                 (!class.is_empty()).then(|| class.to_lowercase()),
@@ -79,6 +84,14 @@ impl Link {
             Some(Lang::En) => "layout en",
             Some(Lang::Ru) => "layout ru",
             None => "layout none",
+        })
+    }
+
+    pub fn field(&mut self, field: Field) -> io::Result<()> {
+        self.send(match field {
+            Field::Unknown => "field unknown",
+            Field::Text => "field text",
+            Field::Password => "field password",
         })
     }
 
@@ -146,6 +159,7 @@ impl Peer {
             }
             match parse(line).ok_or_else(invalid)? {
                 Update::Layout(layout) => self.state.layout = layout,
+                Update::Field(field) => self.state.field = field,
                 Update::Window(window) => {
                     self.state.window = window;
                     self.state.focus += 1;
@@ -264,6 +278,7 @@ pub fn serve(
                             layout: None,
                             window: None,
                             focus,
+                            field: Field::Unknown,
                         },
                     });
                     eprintln!("punto-rs: агент сессии подключён");
@@ -412,6 +427,22 @@ mod tests {
     }
 
     #[test]
+    fn field_kind_is_unknown_until_reported_and_after_reconnect() {
+        let server = Server::start("field", session(own_uid()));
+        let mut link = Link::connect(&server.path()).unwrap();
+        link.layout(Some(Lang::En)).unwrap();
+        assert_eq!(server.until(|_| true).field, Field::Unknown);
+        for field in [Field::Password, Field::Text, Field::Unknown, Field::Text] {
+            link.field(field).unwrap();
+            assert_eq!(server.until(|_| true).field, field);
+        }
+        let mut next = Link::connect(&server.path()).unwrap();
+        next.layout(Some(Lang::En)).unwrap();
+        assert_eq!(server.next(), None);
+        assert_eq!(server.until(|_| true).field, Field::Unknown);
+    }
+
+    #[test]
     fn other_user_and_inactive_session_are_refused() {
         for (name, owner) in [("foreign", session(own_uid() + 1)), ("locked", None)] {
             let server = Server::start(name, owner);
@@ -463,6 +494,7 @@ mod tests {
             "punto-rs-agent 2\n",
             "punto-rs-agent 1\nlayout de\n",
             "punto-rs-agent 1\nkeys ghbdtn\n",
+            "punto-rs-agent 1\nfield ghbdtn\n",
             "punto-rs-agent 1\nwindow a\tb\n",
             &long,
         ]

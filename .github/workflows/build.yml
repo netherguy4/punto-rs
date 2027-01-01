@@ -41,11 +41,10 @@ jobs:
           cargo build --locked
           sh scripts/test-install.sh
 
-      - name: Verify service units
+      - name: Verify service unit
         run: |
           sudo install -Dm755 target/debug/punto-rs /usr/local/bin/punto-rs
           systemd-analyze verify systemd/punto-rs.service
-          XDG_RUNTIME_DIR="$RUNNER_TEMP" systemd-analyze verify --user systemd/punto-rs-agent.service
 
   build:
     name: Linux x86_64
@@ -101,8 +100,8 @@ jobs:
             dist/punto-rs/config/punto-rs.conf
           install -Dm644 systemd/punto-rs.service \
             dist/punto-rs/systemd/punto-rs.service
-          install -Dm644 systemd/punto-rs-agent.service \
-            dist/punto-rs/systemd/punto-rs-agent.service
+          install -Dm644 desktop/io.github.netherguy4.PuntoRs.desktop \
+            dist/punto-rs/desktop/io.github.netherguy4.PuntoRs.desktop
           install -Dm644 README.md dist/punto-rs/README.md
           install -Dm644 LICENSE dist/punto-rs/LICENSE
           install -Dm755 scripts/install.sh dist/punto-rs/scripts/install.sh

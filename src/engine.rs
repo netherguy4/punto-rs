@@ -7,6 +7,7 @@ use std::{
 
 use crate::{
     config::Config,
+    field::Field,
     keys,
     layout::{self, Lang},
     session::ActiveSession,
@@ -41,6 +42,8 @@ pub struct AgentState {
     pub window: Option<String>,
     /// Номер активации окна: растёт и при переходе между окнами одного класса.
     pub focus: u64,
+    /// Вид поля ввода в фокусе.
+    pub field: Field,
 }
 
 #[derive(Default)]
@@ -86,6 +89,11 @@ impl HeldKeys {
             .iter()
             .any(|(_, code)| keys::is_command_modifier(*code))
     }
+}
+
+fn listed(apps: &[String], window: &str) -> bool {
+    let short = window.rsplit('.').next().unwrap_or(window);
+    apps.iter().any(|app| app == window || app == short)
 }
 
 fn short_words_before(phrase: &[Stroke], mut start: usize, shown: Lang) -> usize {
@@ -152,10 +160,13 @@ impl Engine {
     }
 
     /// Отличается ли `state` от известного только раскладкой: тогда это может
-    /// быть ответ на свою же смену раскладки, а не переход в другое окно.
-    pub fn same_window(&self, state: &AgentState) -> bool {
+    /// быть ответ на свою же смену раскладки, а не переход в другое окно или поле.
+    pub fn same_focus(&self, state: &AgentState) -> bool {
         self.active_agent().is_some_and(|agent| {
-            agent.uid == state.uid && agent.focus == state.focus && agent.window == state.window
+            AgentState {
+                layout: agent.layout,
+                ..state.clone()
+            } == *agent
         })
     }
 
@@ -177,14 +188,31 @@ impl Engine {
         else {
             return true;
         };
-        let short = window.rsplit('.').next().unwrap_or(window);
-        cfg.exclude_apps
-            .iter()
-            .any(|app| app == window || app == short)
+        listed(&cfg.exclude_apps, window)
+    }
+
+    /// Вид поля в фокусе и класс окна по данным агента.
+    pub fn focus(&self) -> Option<(Field, Option<&str>)> {
+        self.active_agent()
+            .map(|agent| (agent.field, agent.window.as_deref()))
+    }
+
+    fn in_password(&self) -> bool {
+        matches!(self.focus(), Some((Field::Password, _)))
+    }
+
+    fn auto_allowed(&self, cfg: &Config) -> bool {
+        cfg.auto_switch
+            && !self.excluded(cfg)
+            && match self.focus() {
+                Some((Field::Text, _)) => true,
+                Some((Field::Unknown, Some(window))) => listed(&cfg.unknown_field_apps, window),
+                _ => false,
+            }
     }
 
     fn check_last_word(&mut self, cfg: &Config) {
-        if !cfg.auto_switch || self.excluded(cfg) {
+        if !self.auto_allowed(cfg) {
             return;
         }
         let Some(shown) = self.layout() else {
@@ -286,7 +314,8 @@ impl Engine {
             self.invalidate();
             return;
         }
-        if self.paused || self.session.is_none() || !self.unsynced.is_empty() {
+        if self.paused || self.session.is_none() || !self.unsynced.is_empty() || self.in_password()
+        {
             self.invalidate();
             return;
         }
@@ -631,6 +660,7 @@ mod tests {
             layout,
             window: Some("org.kde.kate".into()),
             focus: 1,
+            field: Field::Text,
         }
     }
 
@@ -813,6 +843,100 @@ mod tests {
             ..agent(Some(Lang::En))
         })));
         assert!(h.type_wrong_word().is_some());
+    }
+
+    impl Harness {
+        fn focus(&mut self, field: Field, window: Option<&str>) {
+            self.event(DeviceEvent::Agent(Some(AgentState {
+                field,
+                window: window.map(str::to_string),
+                ..agent(Some(Lang::En))
+            })));
+        }
+    }
+
+    #[test]
+    fn test_password_field_keeps_nothing_and_ignores_every_hotkey() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.cfg.unknown_field_apps = vec!["kate".into()];
+        h.focus(Field::Password, Some("org.kde.kate"));
+        for phrase in [false, true] {
+            assert!(h.type_wrong_word().is_none());
+            h.type_codes(&PRIVET_ON_EN);
+            assert!(h.engine.buffer.phrase().is_empty());
+            if phrase {
+                h.key(1, 125, 1);
+            }
+            h.tap(keys::KEY_INSERT);
+            if phrase {
+                h.key(1, 125, 0);
+            }
+            assert!(h.ready().is_none(), "{phrase}");
+        }
+        h.focus(Field::Text, Some("org.kde.kate"));
+        assert!(h.fix().is_none());
+        assert!(h.type_wrong_word().is_some());
+    }
+
+    #[test]
+    fn test_entering_password_field_drops_history_and_scheduled_fix() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.focus(Field::Password, Some("org.kde.kate"));
+        assert!(h.fix().is_none());
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.type_codes(&PRIVET_ON_EN);
+        h.tap(keys::KEY_SPACE);
+        h.focus(Field::Password, Some("org.kde.kate"));
+        assert!(h.ready().is_none());
+    }
+
+    #[test]
+    fn test_pause_works_in_password_field() {
+        let mut h = Harness::on_layout(Some(Lang::En));
+        h.focus(Field::Password, None);
+        h.key(1, 125, 1);
+        h.tap(119);
+        h.key(1, 125, 0);
+        assert!(h.engine.paused);
+    }
+
+    #[test]
+    fn test_unknown_field_is_auto_fixed_only_in_listed_apps_but_hotkey_works() {
+        for (window, auto) in [
+            (Some("steam"), true),
+            (Some("org.example.steam"), true),
+            (Some("discord"), false),
+            (Some("konsole"), false),
+            (None, false),
+        ] {
+            let mut h = Harness::on_layout(Some(Lang::En));
+            h.cfg.unknown_field_apps = vec!["steam".into(), "konsole".into()];
+            h.focus(Field::Unknown, window);
+            assert_eq!(h.type_wrong_word().is_some(), auto, "{window:?}");
+            assert!(h.fix().is_some(), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn test_hotkey_works_without_agent() {
+        let mut h = Harness::new();
+        h.type_codes(&PRIVET_ON_EN);
+        assert!(h.fix().is_some());
+    }
+
+    #[test]
+    fn test_only_layout_change_keeps_focus() {
+        let h = Harness::on_layout(Some(Lang::En));
+        let state = agent(Some(Lang::Ru));
+        assert!(h.engine.same_focus(&state));
+        for field in [Field::Unknown, Field::Password] {
+            assert!(!h.engine.same_focus(&AgentState {
+                field,
+                ..state.clone()
+            }));
+        }
+        assert!(!h.engine.same_focus(&AgentState { focus: 2, ..state }));
     }
 
     #[test]

@@ -1,11 +1,14 @@
-//! Агент сессии KDE Plasma: следит за раскладкой и активным окном по D-Bus
-//! пользователя и передаёт демону только их. Клавиатуру агент не читает.
+//! Агент сессии KDE Plasma: следит за раскладкой, активным окном и видом поля
+//! ввода и передаёт демону только их. Клавиатуру агент не читает.
 
 use std::{
     error::Error,
     ffi::CString,
-    fs,
-    os::unix::fs::OpenOptionsExt,
+    fs, io,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,13 +20,17 @@ use std::{
 
 use dbus::{
     blocking::{stdintf::org_freedesktop_dbus::RequestNameReply, Connection},
-    channel::{MatchingReceiver, Sender},
+    channel::{Channel, MatchingReceiver, Sender},
     message::MatchRule,
     strings::ErrorName,
     Message,
 };
 
-use crate::{layout::Lang, link::Link};
+use crate::{
+    field::{Field, Watch},
+    layout::Lang,
+    link::Link,
+};
 
 const KEYBOARD: &str = "org.kde.keyboard";
 const LAYOUTS: &str = "org.kde.KeyboardLayouts";
@@ -54,18 +61,24 @@ fn lang_at(layouts: &[LayoutNames], index: u32) -> Option<Lang> {
 
 /// Работает до `stopped`: при потере демона или D-Bus подключается заново.
 /// `connect` открывает сессионную шину, `script` - путь для скрипта KWin.
+/// `watch` - соединение от KWin; когда KWin его закрывает, работа закончена.
 pub fn run(
     socket: &Path,
     script: &Path,
-    connect: impl Fn() -> Result<Connection, dbus::Error>,
+    connect: impl Fn() -> Result<Channel, dbus::Error>,
+    watch: Option<Watch>,
     stopped: &AtomicBool,
 ) {
+    let mut fields = Fields { watch, stopped };
     let mut last = None;
     while !stopped.load(Ordering::Relaxed) {
         let started = Instant::now();
         let error = connect()
             .map_err(Failure::from)
-            .and_then(|bus| follow(&bus, socket, script, stopped))
+            .and_then(|mut channel| {
+                channel.set_watch_enabled(true);
+                follow(&channel.into(), socket, script, &mut fields, stopped)
+            })
             .err()
             .map(|err| err.to_string());
         if started.elapsed() > SCRIPT_RETRY {
@@ -80,9 +93,65 @@ pub fn run(
         last = error;
         let deadline = Instant::now() + RETRY;
         while Instant::now() < deadline && !stopped.load(Ordering::Relaxed) {
+            fields.read();
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+struct Fields<'a> {
+    watch: Option<Watch>,
+    stopped: &'a AtomicBool,
+}
+
+impl Fields<'_> {
+    fn read(&mut self) -> Field {
+        let Some(watch) = &mut self.watch else {
+            return Field::Unknown;
+        };
+        match watch.read() {
+            Ok(()) => watch.field(),
+            Err(err) => {
+                self.watch = None;
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    self.stopped.store(true, Ordering::Relaxed);
+                } else {
+                    eprintln!("punto-rs: вид поля ввода больше не известен: {err}");
+                }
+                Field::Unknown
+            }
+        }
+    }
+
+    fn fd(&self) -> Option<RawFd> {
+        self.watch.as_ref().map(AsRawFd::as_raw_fd)
+    }
+}
+
+fn wait(bus: &Connection, fields: &Fields) -> io::Result<()> {
+    bus.channel().flush();
+    let watch = bus.channel().watch();
+    let polled = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let mut descriptors = vec![polled(watch.fd, libc::POLLIN)];
+    descriptors.extend(fields.fd().map(|fd| polled(fd, libc::POLLIN)));
+    let result = unsafe {
+        libc::poll(
+            descriptors.as_mut_ptr(),
+            descriptors.len() as libc::nfds_t,
+            TICK.as_millis() as libc::c_int,
+        )
+    };
+    if result < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 struct Windows<'a> {
@@ -175,10 +244,12 @@ impl<'a> Windows<'a> {
 
 impl Drop for Windows<'_> {
     fn drop(&mut self) {
-        let _: Result<(bool,), _> = self
-            .bus
-            .with_proxy(KWIN, "/Scripting", TIMEOUT)
-            .method_call(SCRIPTING, "unloadScript", (PLUGIN,));
+        if let Ok(call) = Message::new_method_call(KWIN, "/Scripting", SCRIPTING, "unloadScript") {
+            let mut call = call.append1(PLUGIN);
+            call.set_no_reply(true);
+            let _ = self.bus.send(call);
+            self.bus.channel().flush();
+        }
         let _ = fs::remove_file(&self.script);
     }
 }
@@ -224,6 +295,7 @@ fn follow(
     bus: &Connection,
     socket: &Path,
     script: &Path,
+    fields: &mut Fields,
     stopped: &AtomicBool,
 ) -> Result<(), Failure> {
     if !matches!(
@@ -248,7 +320,13 @@ fn follow(
     }
     let keyboard = bus.with_proxy(KEYBOARD, "/Layouts", TIMEOUT);
     let mut reported = None;
+    let mut field = Field::Unknown;
     while !stopped.load(Ordering::Relaxed) {
+        let current = fields.read();
+        if current != field {
+            link.field(current)?;
+            field = current;
+        }
         link.check()?;
         if changed.swap(false, Ordering::Relaxed) {
             let (layouts,): (Vec<LayoutNames>,) =
@@ -264,8 +342,13 @@ fn follow(
         for class in activated.try_iter() {
             link.window(&class)?;
         }
-        bus.process(TICK)?;
-        while bus.process(Duration::ZERO)? {}
+        let mut idle = true;
+        while bus.process(Duration::ZERO)? {
+            idle = false;
+        }
+        if idle {
+            wait(bus, fields)?;
+        }
     }
     Ok(())
 }
@@ -275,6 +358,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::{AgentState, DeviceEvent},
+        field::tests::{Kwin, CONTEXT, PASSWORD},
         link,
         session::{ActiveSession, SessionGuard},
     };
@@ -314,10 +398,14 @@ mod tests {
         }
     }
 
-    fn connect(address: &str) -> Result<Connection, dbus::Error> {
-        let mut channel = dbus::channel::Channel::open_private(address)?;
+    fn open(address: &str) -> Result<Channel, dbus::Error> {
+        let mut channel = Channel::open_private(address)?;
         channel.register()?;
-        Ok(Connection::from(channel))
+        Ok(channel)
+    }
+
+    fn connect(address: &str) -> Result<Connection, dbus::Error> {
+        open(address).map(Connection::from)
     }
 
     fn names(names: &[&str]) -> Vec<LayoutNames> {
@@ -415,6 +503,8 @@ mod tests {
         let (actions, received) = mpsc::channel();
         let plasma = fake_plasma(&bus.address, script.clone(), received, stopped.clone());
 
+        let (mut kwin, watch) = Kwin::start();
+        kwin.announce();
         let listener = link::listen(&socket).unwrap();
         let guard = SessionGuard::new(true);
         guard.set(Some(ActiveSession {
@@ -429,7 +519,9 @@ mod tests {
         let agent = {
             let (stopped, address) = (stopped.clone(), bus.address.clone());
             let (socket, script) = (socket.clone(), script.clone());
-            thread::spawn(move || run(&socket, &script, || connect(&address), &stopped))
+            thread::spawn(move || {
+                run(&socket, &script, || open(&address), Some(watch), &stopped);
+            })
         };
 
         until(&rx, |state| {
@@ -454,8 +546,24 @@ mod tests {
         );
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
 
-        stopped.store(true, Ordering::Relaxed);
+        kwin.expect_bind();
+        for (hint, purpose, field) in [
+            (0, 0, Field::Text),
+            (PASSWORD.0, PASSWORD.1, Field::Password),
+            (0, 0, Field::Text),
+        ] {
+            let started = Instant::now();
+            kwin.activate(CONTEXT);
+            kwin.content(CONTEXT, "s3cret", hint, purpose);
+            until(&rx, |state| state.field == field);
+            assert!(started.elapsed() < TICK);
+            kwin.deactivate(CONTEXT);
+            until(&rx, |state| state.field == Field::Unknown);
+        }
+
+        drop(kwin);
         agent.join().unwrap();
+        assert!(stopped.load(Ordering::Relaxed));
         server.join().unwrap();
         plasma.join().unwrap();
         assert!(!script.exists());

@@ -5,6 +5,7 @@ mod config;
 mod daemon;
 mod devices;
 mod engine;
+mod field;
 mod injector;
 mod instance;
 mod keys;
@@ -161,16 +162,26 @@ fn run_agent() {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| die("XDG_RUNTIME_DIR не задан: агент работает в сессии пользователя"));
+    let watch = field::Watch::inherited().unwrap_or_else(|err| {
+        eprintln!("punto-rs: соединение с KWin не принято: {err}");
+        None
+    });
+    if watch.is_none() {
+        eprintln!(
+            "punto-rs: агент запущен не KWin, поля паролей не распознаются; выберите Punto RS в настройках виртуальной клавиатуры"
+        );
+    }
     agent::run(
         Path::new(link::SOCKET),
         &directory.join("punto-rs-window.js"),
-        dbus::blocking::Connection::new_session,
+        || dbus::channel::Channel::get_private(dbus::channel::BusType::Session),
+        watch,
         &stop_flag(),
     );
 }
 
 fn print_help() {
-    println!("punto-rs — исправление раскладки набранного текста\n\nИспользование: punto-rs [опции]\n\n  -c, --config <файл>  конфиг (по умолчанию {DEFAULT_CONFIG})\n      --agent          агент сессии KDE для автоисправления\n      --check-config   проверить конфиг без открытия устройств\n      --check-session  проверить доступность сессии через logind\n  -l, --list-devices   показать устройства ввода\n  -v, --verbose        подробный вывод\n  -V, --version        версия\n  -h, --help           справка\n\nПауза/возобновление: Super+Pause (pause-hotkey).\nДля запуска нужны права на /dev/input/*, /dev/uinput и /run/punto-rs.");
+    println!("punto-rs — исправление раскладки набранного текста\n\nИспользование: punto-rs [опции]\n\n  -c, --config <файл>  конфиг (по умолчанию {DEFAULT_CONFIG})\n      --agent          агент сессии KDE, его запускает KWin\n      --check-config   проверить конфиг без открытия устройств\n      --check-session  проверить доступность сессии через logind\n  -l, --list-devices   показать устройства ввода\n  -v, --verbose        подробный вывод\n  -V, --version        версия\n  -h, --help           справка\n\nПауза/возобновление: Super+Pause (pause-hotkey).\nДля запуска нужны права на /dev/input/*, /dev/uinput и /run/punto-rs.");
 }
 fn die(message: &str) -> ! {
     eprintln!("punto-rs: {message}");
